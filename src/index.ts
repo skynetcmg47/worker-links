@@ -1,302 +1,346 @@
-import { Context as HonoContext, Env as HonoEnv, Hono } from 'hono'
-import * as st from 'simple-runtypes'
+import { Context as HonoContext, Hono } from 'hono'
+import { bodyLimit } from 'hono/body-limit'
+import { timingSafeEqual } from 'hono/utils/buffer'
+import { isSocialCrawler, PREVIEW_IMAGE_PATH, renderPreview } from './preview'
 
-// html.d.ts tells typescript that this is a normal thing to do
-import creationPageHtml from './form.html'
-
-const ADMIN_PATH = '/'
+type Bindings = CloudflareBindings & {
+	WORKERLINKS_SECRET?: string
+	PLAUSIBLE_HOST?: string
+	kv?: KVNamespace
+}
 
 type Variables = {
-	path: string
 	key: string
 	shortUrl: string
 }
 
-type Bindings = {
-	WORKERLINKS_SECRET: string
-	PLAUSIBLE_HOST?: string
-	KV: KVNamespace
-	kv: KVNamespace
-	ENABLE_INDEX_FORM: boolean
-}
-
-const url = st.runtype((v) => {
-	const stringCheck = st.use(st.string(), v)
-	if (!stringCheck.ok) return stringCheck.error
-
-	try {
-		new URL(stringCheck.result)
-		return stringCheck.result
-	} catch {
-		return st.createError('Must be a valid URL')
-	}
-})
-
-const bulkValidator = st.dictionary(
-	// Starting `/` and no ending `/`
-	st.string({ match: /^\/.*?[^\/]$/ }),
-	url,
-)
-
-const checkAuth = (c: Context) =>
-	c.req.header('Authorization') === c.env.WORKERLINKS_SECRET
-
-const unauthorized = (c: Context) =>
-	c.json({ code: '401 Unauthorized', message: 'Unauthorized' }, 401)
-
-type Env = {
-	Bindings: Bindings
-	Variables: Variables
-}
+type Env = { Bindings: Bindings; Variables: Variables }
 type Context = HonoContext<Env>
 const app = new Hono<Env>()
+const MAX_BATCH_SIZE = 100
+const limitAdminBody = bodyLimit({
+	maxSize: 256 * 1024,
+	onError: (context) =>
+		context.json({ message: 'Body must not exceed 256 KiB.' }, 413),
+})
+const SLUG_ALPHABET =
+	'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-'
 
-// store the path, key and short url for reference in requeests
-// e.g. c.get('key')
-app.use('*', async (c, next) => {
-	const path = new URL(c.req.url).pathname
-	let key = path !== '/' ? path.replace(/\/$/, '') : path
-	let shortUrl = new URL(key, c.req.url).toString()
+app.on(['GET', 'HEAD'], PREVIEW_IMAGE_PATH, async (context) => {
+	const asset = await context.env.ASSETS.fetch(context.req.raw)
+	const headers = new Headers(asset.headers)
+	headers.set(
+		'Cache-Control',
+		asset.ok ? 'public, max-age=31536000, immutable' : 'no-store',
+	)
+	return new Response(asset.body, { status: asset.status, headers })
+})
 
-	c.set('path', path)
-	c.set('key', key)
-	c.set('shortUrl', shortUrl)
+app.use('*', async (context, next) => {
+	const requestUrl = new URL(context.req.url)
+	const path = requestUrl.pathname
+	const key = path === '/' ? path : path.replace(/\/+$/, '')
+	context.set('key', key)
+	context.set('shortUrl', requestUrl.origin + key)
+	context.header('Cache-Control', 'no-store')
+	context.header('Vary', 'User-Agent, Authorization')
+	context.header('X-Content-Type-Options', 'nosniff')
 
-	// backwards compat
-	// i could have left env.kv alone, but i like them being CAPITALS.
-	// what can i say?
-	if (c.env.KV == undefined && c.env.kv !== undefined) {
-		c.env.KV = c.env.kv
-		console.warn('WARN: Please change your kv binding to be called KV.')
+	if (!context.env.KV && context.env.kv) {
+		context.env.KV = context.env.kv
+	}
+
+	const adminRequest =
+		path === '/api' ||
+		path.startsWith('/api/') ||
+		!['GET', 'HEAD'].includes(context.req.method) ||
+		(path === '/' && context.req.header('Authorization') !== undefined)
+
+	if (adminRequest) {
+		const secret = context.env.WORKERLINKS_SECRET
+		if (!secret) {
+			return context.json(
+				{ message: 'WORKERLINKS_SECRET is not configured.' },
+				503,
+			)
+		}
+		const token = context.req.header('Authorization')?.replace(/^Bearer /i, '')
+		if (!token || !(await timingSafeEqual(token, secret))) {
+			return context.json({ message: 'Unauthorized' }, 401)
+		}
 	}
 
 	await next()
 })
 
-// handle auth
-app.use('*', async (c, next) => {
-	c.res.headers.set('Vary', 'Authorization')
-
-	if (c.env.WORKERLINKS_SECRET === undefined) {
-		return c.text('Secret is not defined. Please add WORKERLINKS_SECRET.')
+app.post('/api/links', limitAdminBody, async (context) => {
+	const input: unknown = await context.req.json().catch(() => undefined)
+	if (!isRecord(input)) {
+		return context.json({ message: 'Body must be a JSON object.' }, 400)
 	}
-
-	if (!['GET', 'HEAD'].includes(c.req.method) && !checkAuth(c)) {
-		return unauthorized(c)
+	const destination = parseDestination(
+		input.url,
+		new URL(context.req.url).origin,
+	)
+	const count = input.count === undefined ? 1 : input.count
+	if (!destination) {
+		return invalidDestination(context)
 	}
-
-	await next()
-})
-
-// retrieve list of keys
-app.get(ADMIN_PATH, async (c) => {
-	if (c.req.header('Authorization')) {
-		if (!checkAuth(c)) {
-			return unauthorized(c)
-		}
-
-		let { prefix, cursor, limit: limitStr } = c.req.query()
-		prefix = prefix ? decodeURIComponent(prefix) : '/'
-		cursor = cursor ? decodeURIComponent(cursor) : ''
-		let limit = limitStr ? parseInt(decodeURIComponent(limitStr)) : 1000
-
-		let { keys, ...list } = await c.env.KV.list({
-			limit,
-			prefix: prefix.startsWith('/') ? prefix : '/' + prefix,
-			cursor,
-		})
-
-		return c.json({
-			...list,
-			links: keys.map((key) => ({
-				key: key.name,
-			})),
-		})
-	} else {
-		const urlResult = await c.env.KV.get(c.get('key'))
-		if (urlResult == null && c.env.ENABLE_INDEX_FORM) {
-			return c.html(creationPageHtml)
-		}
-		return handleGetHead(c)
-	}
-})
-
-// retrieve key
-app.get('*', handleGetHead)
-
-// handle both GET and HEAD
-async function handleGetHead(c: Context) {
-	// actual logic goes here
-	const urlResult = await c.env.KV.get(c.get('key'))
-
-	if (urlResult == null) {
-		return c.json(
-			{ code: '404 Not Found', message: 'Key does not exist.' },
-			404,
-		)
-	} else {
-		const searchParams = new URL(c.req.url).searchParams
-		const newUrl = new URL(urlResult)
-		searchParams.forEach((value, key) => {
-			newUrl.searchParams.append(key, value)
-		})
-
-		if (c.env.PLAUSIBLE_HOST !== undefined) {
-			c.executionCtx.waitUntil(sendToPlausible(c))
-		}
-
-		return c.redirect(newUrl.toString(), 302)
-	}
-}
-
-// delete specific key
-app.delete('*', async (c) => {
-	const urlResult = await c.env.KV.get(c.get('key'))
-
-	if (urlResult == null) {
-		return c.json(
-			{ code: '404 Not Found', message: 'Key does not exist.' },
-			404,
-		)
-	} else {
-		await c.env.KV.delete(c.get('key'))
-		return c.json({
-			message: 'Short URL deleted succesfully.',
-			key: c.get('key').slice(1),
-			shorturl: c.get('shortUrl'),
-			longurl: urlResult,
-		})
-	}
-})
-
-// add specific key
-app.put('*', createLink)
-
-// add random key
-app.post(ADMIN_PATH, async (c) => {
-	const rawBody = await c.req.text()
-
-	if (!rawBody) {
-		c.set('key', '/' + Math.random().toString(36).slice(5))
-		c.set('shortUrl', new URL(c.get('key'), c.req.url).toString())
-		return await createLink(c)
-	} else {
-		// Bulk upload from body
-
-		let json: unknown
-		try {
-			json = JSON.parse(rawBody)
-		} catch {
-			return c.json(
-				{
-					code: '400 Bad Request',
-					message: 'Body must be valid JSON, or none at all.',
-				},
-				400,
-			)
-		}
-
-		const result = st.use(bulkValidator, json)
-		if (!result.ok) {
-			return c.json(
-				{
-					code: '400 Bad Request',
-					message: 'Body must be a standard JSON object mapping keys to urls.',
-					example: {
-						'/short': 'https://example.com/really-really-really-long-1',
-						'/other': 'https://subdomain.example.com/and-some-long-path',
-					},
-				},
-				400,
-			)
-		}
-
-		for (const [key, url] of Object.entries(result.result)) {
-			await c.env.KV.put(key, url)
-		}
-
-		return Response.json(
-			{
-				message: 'URLs created successfully',
-				entries: Object.entries(result.result).map(([key, longurl]) => ({
-					key: key.slice(1),
-					shorturl: new URL(key, c.req.url),
-					longurl,
-				})),
-			},
-			{ status: 200 },
-		)
-	}
-})
-
-async function createLink(c: Context) {
-	const url = c.req.header('URL')
-
-	if (url == null || !validateUrl(url)) {
-		return c.json(
-			{
-				code: '400 Bad Request',
-				message: "No valid URL given. Please set a 'URL' header.",
-			},
+	if (
+		!Number.isInteger(count) ||
+		typeof count !== 'number' ||
+		count < 1 ||
+		count > MAX_BATCH_SIZE
+	) {
+		return context.json(
+			{ message: 'count must be an integer from 1 to 100.' },
 			400,
 		)
 	}
 
-	await c.env.KV.put(c.get('key'), url)
-	return Response.json(
+	const reserved = new Set<string>()
+	const keys = await Promise.all(
+		Array.from({ length: count }, () => generateKey(context, reserved)),
+	)
+	await Promise.all(keys.map((key) => context.env.KV.put(key, destination)))
+	return context.json(
 		{
-			message: 'URL created succesfully.',
-			key: c.get('key').slice(1),
-			shorturl: c.get('shortUrl'),
-			longurl: url,
+			url: destination,
+			links: keys.map((key) => new URL(context.req.url).origin + key),
 		},
-		{
-			status: 200,
-		},
+		201,
+	)
+})
+
+app.get('/api/links', listLinks)
+app.all('/api/*', (context) =>
+	context.json({ message: 'API route not found.' }, 404),
+)
+app.all('/api', (context) =>
+	context.json({ message: 'API route not found.' }, 404),
+)
+app.all('/_assets/*', (context) => context.notFound())
+app.all('/_assets', (context) => context.notFound())
+
+app.get('/', (context) =>
+	context.req.header('Authorization')
+		? listLinks(context)
+		: handleGetHead(context),
+)
+app.get('*', handleGetHead)
+
+async function handleGetHead(context: Context) {
+	const stored = await context.env.KV.get(context.get('key'))
+	if (stored === null) {
+		return context.json({ message: 'Link not found.' }, 404)
+	}
+	const destination = parseDestination(stored, new URL(context.req.url).origin)
+	if (!destination) {
+		return context.json({ message: 'Stored destination is invalid.' }, 502)
+	}
+	const target = new URL(destination)
+	new URL(context.req.url).searchParams.forEach((value, name) => {
+		target.searchParams.append(name, value)
+	})
+
+	if (isSocialCrawler(context.req.header('User-Agent') ?? '')) {
+		context.header(
+			'Content-Security-Policy',
+			"default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+		)
+		return context.html(
+			renderPreview(context.get('shortUrl'), target.toString()),
+		)
+	}
+	if (context.env.PLAUSIBLE_HOST) {
+		context.executionCtx.waitUntil(sendToPlausible(context))
+	}
+	return context.redirect(target.toString(), 302)
+}
+
+app.put('*', createLink)
+
+app.delete('*', async (context) => {
+	const key = context.get('key')
+	if (!isWritableKey(key)) {
+		return context.json({ message: 'Invalid or reserved link path.' }, 400)
+	}
+	const destination = await context.env.KV.get(key)
+	if (destination === null) {
+		return context.json({ message: 'Link not found.' }, 404)
+	}
+	await context.env.KV.delete(key)
+	return context.json({
+		message: 'Short URL deleted successfully.',
+		key: key.slice(1),
+		shorturl: context.get('shortUrl'),
+		longurl: destination,
+	})
+})
+
+app.post('/', limitAdminBody, async (context) => {
+	const body = await context.req.text()
+	if (!body) {
+		context.set('key', await generateKey(context, new Set()))
+		context.set(
+			'shortUrl',
+			new URL(context.req.url).origin + context.get('key'),
+		)
+		return createLink(context)
+	}
+	let input: unknown
+	try {
+		input = JSON.parse(body)
+	} catch {
+		return context.json({ message: 'Body must be valid JSON.' }, 400)
+	}
+	if (!isRecord(input)) {
+		return context.json(
+			{ message: 'Body must map link paths to destination URLs.' },
+			400,
+		)
+	}
+	const entries = Object.entries(input)
+	if (entries.length < 1 || entries.length > MAX_BATCH_SIZE) {
+		return context.json({ message: 'Provide between 1 and 100 links.' }, 400)
+	}
+	const validated: Array<[string, string]> = []
+	for (const [key, value] of entries) {
+		const destination = parseDestination(value, new URL(context.req.url).origin)
+		if (!isWritableKey(key) || !destination) {
+			return context.json(
+				{ message: 'Invalid link path or destination URL.' },
+				400,
+			)
+		}
+		validated.push([key, destination])
+	}
+	await Promise.all(
+		validated.map(([key, destination]) => context.env.KV.put(key, destination)),
+	)
+	return context.json({
+		message: 'URLs created successfully.',
+		entries: validated.map(([key, destination]) => ({
+			key: key.slice(1),
+			shorturl: new URL(context.req.url).origin + key,
+			longurl: destination,
+		})),
+	})
+})
+
+app.all('*', (context) => {
+	context.header('Allow', 'GET, HEAD, POST, PUT, DELETE')
+	return context.json({ message: 'Method not allowed.' }, 405)
+})
+
+async function createLink(context: Context) {
+	const key = context.get('key')
+	if (!isWritableKey(key)) {
+		return context.json({ message: 'Invalid or reserved link path.' }, 400)
+	}
+	const destination = parseDestination(
+		context.req.header('URL'),
+		new URL(context.req.url).origin,
+	)
+	if (!destination) {
+		return invalidDestination(context)
+	}
+	await context.env.KV.put(key, destination)
+	return context.json({
+		message: 'URL created successfully.',
+		key: key.slice(1),
+		shorturl: context.get('shortUrl'),
+		longurl: destination,
+	})
+}
+
+async function listLinks(context: Context) {
+	const limit = Number(context.req.query('limit') ?? '1000')
+	if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
+		return context.json(
+			{ message: 'limit must be an integer from 1 to 1000.' },
+			400,
+		)
+	}
+	const prefix = context.req.query('prefix') ?? '/'
+	const { keys, ...page } = await context.env.KV.list({
+		limit,
+		prefix: prefix.startsWith('/') ? prefix : '/' + prefix,
+		cursor: context.req.query('cursor'),
+	})
+	return context.json({
+		...page,
+		links: keys.map((entry) => ({ key: entry.name })),
+	})
+}
+
+async function generateKey(context: Context, reserved: Set<string>) {
+	for (let attempt = 0; attempt < 5; attempt++) {
+		const bytes = crypto.getRandomValues(new Uint8Array(12))
+		const key =
+			'/' + Array.from(bytes, (byte) => SLUG_ALPHABET[byte & 63]).join('')
+		if (reserved.has(key)) continue
+		reserved.add(key)
+		if ((await context.env.KV.get(key)) === null) return key
+	}
+	throw new Error('Could not allocate an unused link path.')
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isWritableKey(key: string) {
+	if (key === '/') return true
+	return (
+		/^\/[A-Za-z0-9._~-]+(?:\/[A-Za-z0-9._~-]+)*$/.test(key) &&
+		!key.split('/').some((segment) => segment === '.' || segment === '..') &&
+		!/^\/(?:api|_assets)(?:\/|$)/.test(key)
 	)
 }
 
-app.post('/*', async (c) =>
-	c.json(
-		{
-			code: '405 Method Not Allowed',
-			message: 'POST not valid for individual keys. Did you mean PUT?',
-		},
-		405,
-	),
-)
-
-app.all('*', (c) =>
-	c.json(
-		{
-			code: '405 Method Not Allowed',
-			message:
-				'Unsupported method. Please use one of GET, PUT, POST, DELETE, HEAD.',
-		},
-		405,
-	),
-)
-
-// PLAUSIBLE_HOST should be the full URL to your Plausible Analytics instance
-// e.g. https://plausible.io/
-async function sendToPlausible(c: Context) {
-	const url = c.env.PLAUSIBLE_HOST + 'api/event'
-	const headers = new Headers()
-	headers.append('User-Agent', c.req.header('User-Agent') || '')
-	headers.append('X-Forwarded-For', c.req.header('X-Forwarded-For') || '')
-	headers.append('Content-Type', 'application/json')
-
-	const data = {
-		name: 'pageview',
-		url: c.req.url,
-		domain: new URL(c.req.url).hostname,
-		referrer: c.req.header('referer'),
+function parseDestination(value: unknown, origin: string) {
+	if (typeof value !== 'string') return undefined
+	try {
+		const destination = new URL(value)
+		if (
+			!['http:', 'https:'].includes(destination.protocol) ||
+			destination.username ||
+			destination.password ||
+			destination.origin === origin
+		)
+			return undefined
+		return destination.toString()
+	} catch {
+		return undefined
 	}
-	await fetch(url, { method: 'POST', headers, body: JSON.stringify(data) })
 }
 
-function validateUrl(url: string) {
-	return URL.canParse(url)
+function invalidDestination(context: Context) {
+	return context.json(
+		{
+			message:
+				'Provide an absolute http/https URL without credentials, on a different origin.',
+		},
+		400,
+	)
+}
+
+async function sendToPlausible(context: Context) {
+	await fetch(new URL('api/event', context.env.PLAUSIBLE_HOST), {
+		method: 'POST',
+		headers: {
+			'User-Agent': context.req.header('User-Agent') ?? '',
+			'X-Forwarded-For': context.req.header('CF-Connecting-IP') ?? '',
+			'Content-Type': 'application/json',
+		},
+		body: JSON.stringify({
+			name: 'pageview',
+			url: context.req.url,
+			domain: new URL(context.req.url).hostname,
+			referrer: context.req.header('referer'),
+		}),
+	})
 }
 
 export default app

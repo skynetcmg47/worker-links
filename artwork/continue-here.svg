@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <defs>
+    <linearGradient id="paper" x2="1" y2="1">
+      <stop stop-color="#fffaf0"/>
+      <stop offset="1" stop-color="#e9eee2"/>
+    </linearGradient>
+    <linearGradient id="ink" x2="1" y2="1">
+      <stop stop-color="#164d40"/>
+      <stop offset="1" stop-color="#0b2e29"/>
+    </linearGradient>
+    <clipPath id="panel"><rect x="28" y="28" width="1144" height="574" rx="32"/></clipPath>
+  </defs>
+  <rect width="1200" height="630" fill="url(#paper)"/>
+  <rect x="28" y="28" width="1144" height="574" rx="32" fill="url(#ink)"/>
+  <g clip-path="url(#panel)" fill="none" stroke="#c4e6c4" stroke-opacity=".1">
+    <circle cx="1050" cy="510" r="190"/>
+    <circle cx="1050" cy="510" r="260"/>
+    <circle cx="1050" cy="510" r="330"/>
+    <circle cx="1050" cy="510" r="400"/>
+    <circle cx="1050" cy="510" r="470"/>
+  </g>
+  <rect x="88" y="88" width="225" height="42" rx="21" fill="#d7edce"/>
+  <circle cx="111" cy="109" r="5" fill="#164d40"/>
+  <text x="130" y="115" fill="#164d40" font-family="DejaVu Sans, sans-serif" font-size="14" font-weight="700" letter-spacing="2">YOUR NEXT STOP</text>
+  <text x="84" y="303" fill="#fffaf0" font-family="DejaVu Serif, Georgia, serif" font-size="98" font-weight="700" letter-spacing="-5">Continue here</text>
+  <text x="91" y="365" fill="#c4d8c9" font-family="DejaVu Sans, sans-serif" font-size="25">One click. Right where you want to be.</text>
+  <path d="M92 479H758" stroke="#c4e6c4" stroke-opacity=".28"/>
+  <text x="91" y="527" fill="#d9e7d8" font-family="DejaVu Sans, sans-serif" font-size="17" letter-spacing="1">OPEN THE LINK TO CONTINUE</text>
+  <circle cx="1032" cy="474" r="78" fill="#ff875e"/>
+  <path d="M995 474H1066M1036 444L1066 474L1036 504" fill="none" stroke="#123f37" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="1106" cy="97" r="5" fill="#ff875e"/>
+</svg>

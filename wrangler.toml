@@ -1,23 +1,21 @@
 name = "worker-links"
 main = "src/index.ts"
-
-# optional
-#logpush = true
-
-# Change these!!
-kv_namespaces = [
-  
-  # Replace below line with your namespace ID ('npm run createkv' output) 
-  { binding = "KV", id = "1be44406edc142a084435e24dbf8ae1d", preview_id = "15cfb90ecd654b8f8a9ccd600832093f" }
-
-  ]
-
-compatibility_flags = []
-compatibility_date = "2023-11-08"
-
-# Remove or comment out the route line if using workers_dev (and set below to true)
+account_id = "9662acaa33c6a5570bc433cd67dc69f2"
+compatibility_date = "2026-12-20"
 workers_dev = false
-route = { pattern = "erisa.link/*", zone_name = "erisa.link" }
+preview_urls = false
+minify = true
+routes = [{ pattern = "short.dudutools.store", custom_domain = true }]
 
-[vars]
-ENABLE_INDEX_FORM = false
+[[kv_namespaces]]
+binding = "KV"
+id = "689af21b812544bba9014ef649da805f"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
+
+[observability]
+enabled = true
+head_sampling_rate = 0.1

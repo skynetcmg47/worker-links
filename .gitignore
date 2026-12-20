@@ -12,3 +12,7 @@ wrangler.prod.toml
 .mf
 .wrangler/
 .idea/
+.dev.vars*
+!.dev.vars.example
+.env*
+!.env.example
