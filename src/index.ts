@@ -1,6 +1,7 @@
 import { Context as HonoContext, Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { timingSafeEqual } from 'hono/utils/buffer'
+import { readStats, recordClick } from './analytics'
 import { isSocialCrawler, PREVIEW_IMAGE_PATH, renderPreview } from './preview'
 
 type Bindings = CloudflareBindings & {
@@ -113,6 +114,43 @@ app.post('/api/links', limitAdminBody, async (context) => {
 })
 
 app.get('/api/links', listLinks)
+app.get('/api/stats', async (context) => {
+	const daysInput = context.req.query('days') ?? '7'
+	const days = Number(daysInput)
+	if (
+		!/^\d+$/.test(daysInput) ||
+		!Number.isInteger(days) ||
+		days < 1 ||
+		days > 365
+	) {
+		return context.json(
+			{ message: 'days must be an integer from 1 to 365.' },
+			400,
+		)
+	}
+	const link = context.req.query('link')
+	if (link !== undefined && !isWritableKey(link)) {
+		return context.json(
+			{ message: 'link must be a normalized link path.' },
+			400,
+		)
+	}
+	if (!context.env.ANALYTICS_DB) {
+		return context.json(
+			{ message: 'Analytics database is not configured.' },
+			503,
+		)
+	}
+	try {
+		return context.json(await readStats(context.env.ANALYTICS_DB, days, link))
+	} catch {
+		console.error(JSON.stringify({ event: 'analytics_read_failed' }))
+		return context.json(
+			{ message: 'Statistics are temporarily unavailable.' },
+			503,
+		)
+	}
+})
 app.all('/api/*', (context) =>
 	context.json({ message: 'API route not found.' }, 404),
 )
@@ -150,6 +188,11 @@ async function handleGetHead(context: Context) {
 		)
 		return context.html(
 			renderPreview(context.get('shortUrl'), target.toString()),
+		)
+	}
+	if (context.req.method === 'GET' && context.env.ANALYTICS_DB) {
+		context.executionCtx.waitUntil(
+			recordClick(context.env.ANALYTICS_DB, context.get('key')),
 		)
 	}
 	if (context.env.PLAUSIBLE_HOST) {

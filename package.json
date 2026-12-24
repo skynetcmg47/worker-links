@@ -5,6 +5,8 @@
 	"author": "Erisa A",
 	"license": "MIT",
 	"scripts": {
+		"link": "node scripts/create-link.mjs",
+		"stats": "node scripts/stats.mjs",
 		"format": "prettier --write '**/*.{ts,js,css,json,md,html}'",
 		"deploy": "wrangler deploy",
 		"dev": "wrangler dev",

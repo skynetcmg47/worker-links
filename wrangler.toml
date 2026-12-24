@@ -11,6 +11,12 @@ routes = [{ pattern = "short.dudutools.store", custom_domain = true }]
 binding = "KV"
 id = "689af21b812544bba9014ef649da805f"
 
+[[d1_databases]]
+binding = "ANALYTICS_DB"
+database_name = "worker-links-analytics"
+database_id = "416074f5-3758-4a7d-a1b6-0836fba7376e"
+migrations_dir = "migrations"
+
 [assets]
 directory = "./public"
 binding = "ASSETS"
